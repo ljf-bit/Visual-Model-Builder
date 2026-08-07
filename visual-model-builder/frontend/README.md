@@ -1,4 +1,22 @@
-# React + TypeScript + Vite
+# Visual Model Builder Frontend
+
+React、TypeScript、Vite 与 React Flow 实现的 Visual Model Builder 工作台前端。
+
+完整功能说明、启动步骤、测试命令和产品边界请参阅[项目 README](../README.md)。
+
+常用命令：
+
+```bash
+npm run dev
+npm run lint
+npm test
+npm run test:e2e
+npm run build
+```
+
+<!-- Vite template reference retained below for framework-specific notes. -->
+
+## Vite Template Reference
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 

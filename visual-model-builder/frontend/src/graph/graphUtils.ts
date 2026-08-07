@@ -5,7 +5,7 @@
  * Placeholder for Phase 1 — will be expanded as needed.
  */
 
-import type { GraphEdge, GraphNode, ProjectGraph } from '../types';
+import type { GraphEdge, GraphNode, ProjectGraph, ProjectModules } from '../types';
 
 function escapeForRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -118,8 +118,8 @@ function normalizeEdge(rawEdge: unknown, validNodeIds: Set<string>, usedEdgeIds:
     id: edgeId,
     source: rawEdge.source,
     target: rawEdge.target,
-    sourceHandle: typeof rawEdge.sourceHandle === 'string' ? rawEdge.sourceHandle : undefined,
-    targetHandle: typeof rawEdge.targetHandle === 'string' ? rawEdge.targetHandle : undefined,
+    sourceHandle: typeof rawEdge.sourceHandle === 'string' ? rawEdge.sourceHandle : 'output',
+    targetHandle: typeof rawEdge.targetHandle === 'string' ? rawEdge.targetHandle : 'input',
   };
 }
 
@@ -215,9 +215,114 @@ export function normalizeProjectGraph(project: unknown): ProjectGraph | null {
   const normalizedEdges = candidate.edges
     .map((rawEdge) => normalizeEdge(rawEdge, validNodeIds, usedEdgeIds))
     .filter((edge): edge is GraphEdge => edge !== null);
+  const emptyModules: ProjectModules = {
+    version: '1.2.0',
+    definitions: [],
+    instances: [],
+    series: [],
+    groups: [],
+    view: {
+      version: '1.1.0',
+      level: 'overview',
+      scopeId: null,
+      focusedInstanceId: null,
+      cursorByScope: {},
+      expandedStageStackId: null,
+      expandedBlockStackId: null,
+      compactPositions: {},
+    },
+  };
+  let normalizedModules = emptyModules;
+  if (isRecord(candidate.modules)) {
+    const rawModules = candidate.modules;
+    const rawModulesVersion: unknown = rawModules.version;
+    if (
+      (rawModulesVersion === '1.0.0' || rawModulesVersion === '1.1.0' || rawModulesVersion === '1.2.0')
+      && Array.isArray(rawModules.definitions)
+      && Array.isArray(rawModules.instances)
+      && Array.isArray(rawModules.series)
+      && Array.isArray(rawModules.groups)
+    ) {
+      const parsed = rawModules as unknown as ProjectModules;
+      const definitionIds = new Set(parsed.definitions.map((item) => item.id));
+      const instanceIds = new Set(parsed.instances.map((item) => item.id));
+      const seriesIds = new Set(parsed.series.map((item) => item.id));
+      const mappingsAreValid = parsed.instances.every(
+        (instance) =>
+          definitionIds.has(instance.definitionId)
+          && seriesIds.has(instance.seriesId)
+          && Object.values(instance.nodeIdsByLocalId).every((nodeId) => validNodeIds.has(nodeId)),
+      );
+      const seriesAreValid = parsed.series.every(
+        (series) =>
+          definitionIds.has(series.definitionId)
+          && series.instanceIds.length > 0
+          && series.instanceIds.every((instanceId) => instanceIds.has(instanceId)),
+      );
+      const groupsAreValid = parsed.groups.every((group) =>
+        group.seriesIds.every((seriesId) => seriesIds.has(seriesId)));
+      if (mappingsAreValid && seriesAreValid && groupsAreValid) {
+        const rawView = isRecord(rawModules.view) ? rawModules.view : null;
+        const validScopeIds = new Set([
+          ...parsed.groups.map((group) => `group:${group.id}`),
+          ...parsed.series.map((series) => `series:${series.id}`),
+        ]);
+        const level = rawView?.level;
+        const scopeId = typeof rawView?.scopeId === 'string' && validScopeIds.has(rawView.scopeId)
+          ? rawView.scopeId
+          : null;
+        const focusedInstanceId = typeof rawView?.focusedInstanceId === 'string'
+          && instanceIds.has(rawView.focusedInstanceId)
+          ? rawView.focusedInstanceId
+          : null;
+        const validCompactIds = new Set<string>([
+          ...validScopeIds,
+          ...instanceIds,
+          ...[...validNodeIds].map((nodeId) => `node:${nodeId}`),
+        ]);
+        const compactPositions: Record<string, { x: number; y: number }> = {};
+        if (isRecord(rawView?.compactPositions)) {
+          for (const [itemId, rawPosition] of Object.entries(rawView.compactPositions)) {
+            if (
+              validCompactIds.has(itemId)
+              && isRecord(rawPosition)
+              && isFiniteNumber(rawPosition.x)
+              && isFiniteNumber(rawPosition.y)
+            ) {
+              compactPositions[itemId] = { x: rawPosition.x, y: rawPosition.y };
+            }
+          }
+        }
+        normalizedModules = {
+          ...(JSON.parse(JSON.stringify(parsed)) as ProjectModules),
+          version: '1.2.0',
+          view: {
+            version: '1.1.0',
+            level: level === 'blocks' || level === 'instance' || level === 'full' ? level : 'overview',
+            scopeId,
+            focusedInstanceId,
+            cursorByScope: isRecord(rawView?.cursorByScope)
+              ? Object.fromEntries(Object.entries(rawView.cursorByScope).filter(([, value]) => Number.isInteger(value))) as Record<string, number>
+              : {},
+            expandedStageStackId: typeof rawView?.expandedStageStackId === 'string'
+              ? rawView.expandedStageStackId
+              : null,
+            expandedBlockStackId: typeof rawView?.expandedBlockStackId === 'string'
+              ? rawView.expandedBlockStackId
+              : null,
+            compactPositions,
+          },
+        };
+        if (normalizedModules.view.level !== 'full' && !normalizedModules.view.scopeId) {
+          normalizedModules.view.level = 'overview';
+          normalizedModules.view.focusedInstanceId = null;
+        }
+      }
+    }
+  }
 
   return {
-    version: typeof candidate.version === 'string' ? candidate.version : '2.0.0',
+    version: '3.3.0',
     metadata: {
       name: typeof candidate.metadata?.name === 'string' ? candidate.metadata.name : 'Imported Project',
       createdAt: typeof candidate.metadata?.createdAt === 'string' ? candidate.metadata.createdAt : now,
@@ -225,5 +330,6 @@ export function normalizeProjectGraph(project: unknown): ProjectGraph | null {
     },
     nodes: normalizedNodes,
     edges: normalizedEdges,
+    modules: normalizedModules,
   };
 }

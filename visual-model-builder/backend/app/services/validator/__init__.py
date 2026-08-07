@@ -11,6 +11,7 @@ from app.services.training import (
 )
 
 SUPPORTED_METRICS = {"Accuracy", "Precision", "Recall", "F1", "AllClassificationMetrics"}
+SUPPORTED_MODULE_METADATA_VERSIONS = {"1.0.0", "1.1.0", "1.2.0"}
 
 
 def _append_unique(items: list[str], message: str) -> None:
@@ -36,6 +37,148 @@ def _is_positive_number(value: object) -> bool:
     return isinstance(value, (int, float)) and float(value) > 0
 
 
+def _validate_module_metadata(ir_graph: IRGraph, global_errors: list[str]) -> None:
+    modules = ir_graph.modules
+    if not modules:
+        return
+
+    definitions = modules.get("definitions")
+    instances = modules.get("instances")
+    series_items = modules.get("series")
+    groups = modules.get("groups")
+    module_version = modules.get("version")
+    if module_version not in SUPPORTED_MODULE_METADATA_VERSIONS:
+        _append_unique(
+            global_errors,
+            f"Unsupported module metadata version `{module_version}`; expected one of "
+            f"{', '.join(sorted(SUPPORTED_MODULE_METADATA_VERSIONS))}.",
+        )
+        return
+    if (
+        not isinstance(definitions, list)
+        or not isinstance(instances, list)
+        or not isinstance(series_items, list)
+        or not isinstance(groups, list)
+    ):
+        _append_unique(global_errors, "Module metadata is malformed.")
+        return
+
+    def_by_id = {str(item.get("id")): item for item in definitions if isinstance(item, dict)}
+    instance_by_id = {str(item.get("id")): item for item in instances if isinstance(item, dict)}
+    series_by_id = {str(item.get("id")): item for item in series_items if isinstance(item, dict)}
+    concrete_node_map = {node.node_id: node for node in ir_graph.nodes}
+    concrete_edges = {
+        (
+            edge.get("source"),
+            edge.get("target"),
+            edge.get("sourceHandle") or "output",
+            edge.get("targetHandle") or "input",
+        )
+        for edge in ir_graph.edges
+    }
+
+    for label, raw_items, indexed in (
+        ("definition", definitions, def_by_id),
+        ("instance", instances, instance_by_id),
+        ("series", series_items, series_by_id),
+    ):
+        if len(indexed) != len(raw_items):
+            _append_unique(global_errors, f"Module metadata contains duplicate or invalid {label} IDs.")
+
+    owned_concrete_ids: set[str] = set()
+    for instance_id, instance in instance_by_id.items():
+        definition_id = instance.get("definitionId")
+        series_id = instance.get("seriesId")
+        definition = def_by_id.get(str(definition_id))
+        series = series_by_id.get(str(series_id))
+        mapping = instance.get("nodeIdsByLocalId")
+        if definition is None or series is None or not isinstance(mapping, dict):
+            _append_unique(global_errors, f"Module instance `{instance_id}` references incomplete metadata.")
+            continue
+        local_nodes = definition.get("nodes")
+        if not isinstance(local_nodes, list):
+            _append_unique(global_errors, f"Module definition `{definition_id}` has invalid nodes.")
+            continue
+        local_by_id = {
+            str(node.get("id")): node
+            for node in local_nodes
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+        }
+        if set(mapping) != set(local_by_id):
+            _append_unique(global_errors, f"Module instance `{instance_id}` does not map every definition node exactly once.")
+        for local_id, concrete_id in mapping.items():
+            concrete_id = str(concrete_id)
+            concrete = concrete_node_map.get(concrete_id)
+            local_node = local_by_id.get(str(local_id))
+            if concrete is None or local_node is None:
+                _append_unique(global_errors, f"Module instance `{instance_id}` maps a missing node.")
+                continue
+            if concrete_id in owned_concrete_ids:
+                _append_unique(global_errors, f"Expanded node `{concrete_id}` belongs to more than one module instance.")
+            owned_concrete_ids.add(concrete_id)
+            if concrete.op != local_node.get("type"):
+                _append_unique(
+                    global_errors,
+                    f"Module instance `{instance_id}` node `{concrete_id}` does not match its definition type.",
+                )
+        for local_edge in definition.get("edges", []):
+            if not isinstance(local_edge, dict):
+                continue
+            concrete_edge = (
+                mapping.get(str(local_edge.get("source"))),
+                mapping.get(str(local_edge.get("target"))),
+                local_edge.get("sourceHandle") or "output",
+                local_edge.get("targetHandle") or "input",
+            )
+            if concrete_edge not in concrete_edges:
+                _append_unique(global_errors, f"Module instance `{instance_id}` is missing an internal expanded edge.")
+
+    for series_id, series in series_by_id.items():
+        definition_id = str(series.get("definitionId"))
+        instance_ids = series.get("instanceIds")
+        definition = def_by_id.get(definition_id)
+        if definition is None or not isinstance(instance_ids, list) or not instance_ids:
+            _append_unique(global_errors, f"Module series `{series_id}` is incomplete.")
+            continue
+        ordered_instances = []
+        for index, raw_instance_id in enumerate(instance_ids):
+            instance = instance_by_id.get(str(raw_instance_id))
+            if (
+                instance is None
+                or instance.get("seriesId") != series_id
+                or instance.get("definitionId") != definition_id
+                or instance.get("index") != index
+            ):
+                _append_unique(global_errors, f"Module series `{series_id}` has a broken instance order.")
+                continue
+            ordered_instances.append(instance)
+
+        output_binding = definition.get("outputBinding")
+        input_bindings = definition.get("inputBindings")
+        if not isinstance(output_binding, dict) or not isinstance(input_bindings, list):
+            _append_unique(global_errors, f"Module definition `{definition_id}` has invalid boundary bindings.")
+            continue
+        for previous, current in zip(ordered_instances, ordered_instances[1:]):
+            previous_mapping = previous.get("nodeIdsByLocalId", {})
+            current_mapping = current.get("nodeIdsByLocalId", {})
+            source = previous_mapping.get(str(output_binding.get("nodeId")))
+            for binding in input_bindings:
+                if not isinstance(binding, dict):
+                    continue
+                expected = (
+                    source,
+                    current_mapping.get(str(binding.get("nodeId"))),
+                    output_binding.get("handle") or "output",
+                    binding.get("handle") or "input",
+                )
+                if expected not in concrete_edges:
+                    _append_unique(global_errors, f"Module series `{series_id}` is not continuously connected.")
+
+    for group in groups:
+        if not isinstance(group, dict) or any(str(value) not in series_by_id for value in group.get("seriesIds", [])):
+            _append_unique(global_errors, "A module group references a missing series.")
+
+
 def _validate_model_params(node, node_errors: dict[str, list[str]]) -> None:
     params = node.params
 
@@ -44,17 +187,49 @@ def _validate_model_params(node, node_errors: dict[str, list[str]]) -> None:
         if not isinstance(input_shape, list) or len(input_shape) != 3 or not all(_is_positive_int(v) for v in input_shape):
             _add_node_error(node_errors, node.node_id, "Input requires inputShape as [C, H, W] with positive integers.")
     elif node.op == "Conv2d":
-        for key in ("in_channels", "out_channels", "kernel_size", "stride"):
-            if not _is_positive_int(params.get(key)):
+        defaults = {"dilation": 1, "groups": 1}
+        for key in ("in_channels", "out_channels", "kernel_size", "stride", "dilation", "groups"):
+            if not _is_positive_int(params.get(key, defaults.get(key))):
                 _add_node_error(node_errors, node.node_id, f"Conv2d parameter `{key}` must be a positive integer.")
         if not _is_non_negative_int(params.get("padding")):
             _add_node_error(node_errors, node.node_id, "Conv2d parameter `padding` must be a non-negative integer.")
-    elif node.op == "MaxPool2d":
+        groups = params.get("groups", 1)
+        in_channels = params.get("in_channels")
+        out_channels = params.get("out_channels")
+        if _is_positive_int(groups) and _is_positive_int(in_channels) and in_channels % groups != 0:
+            _add_node_error(node_errors, node.node_id, "Conv2d in_channels must be divisible by groups.")
+        if _is_positive_int(groups) and _is_positive_int(out_channels) and out_channels % groups != 0:
+            _add_node_error(node_errors, node.node_id, "Conv2d out_channels must be divisible by groups.")
+    elif node.op in {"MaxPool2d", "AvgPool2d"}:
         for key in ("kernel_size", "stride"):
             if not _is_positive_int(params.get(key)):
-                _add_node_error(node_errors, node.node_id, f"MaxPool2d parameter `{key}` must be a positive integer.")
+                _add_node_error(node_errors, node.node_id, f"{node.op} parameter `{key}` must be a positive integer.")
         if not _is_non_negative_int(params.get("padding")):
-            _add_node_error(node_errors, node.node_id, "MaxPool2d parameter `padding` must be a non-negative integer.")
+            _add_node_error(node_errors, node.node_id, f"{node.op} parameter `padding` must be a non-negative integer.")
+    elif node.op == "AdaptiveAvgPool2d":
+        if not _is_positive_int(params.get("output_size")):
+            _add_node_error(node_errors, node.node_id, "AdaptiveAvgPool2d output_size must be a positive integer.")
+    elif node.op == "BatchNorm2d":
+        if not _is_positive_int(params.get("num_features")):
+            _add_node_error(node_errors, node.node_id, "BatchNorm2d num_features must be a positive integer.")
+        if not _is_positive_number(params.get("eps")):
+            _add_node_error(node_errors, node.node_id, "BatchNorm2d eps must be greater than 0.")
+        momentum = params.get("momentum")
+        if not isinstance(momentum, (int, float)) or not 0 <= float(momentum) <= 1:
+            _add_node_error(node_errors, node.node_id, "BatchNorm2d momentum must be between 0 and 1.")
+    elif node.op == "Dropout":
+        probability = params.get("p")
+        if not isinstance(probability, (int, float)) or not 0 <= float(probability) < 1:
+            _add_node_error(node_errors, node.node_id, "Dropout p must be in [0, 1).")
+    elif node.op == "LeakyReLU":
+        if not isinstance(params.get("negative_slope"), (int, float)) or float(params["negative_slope"]) < 0:
+            _add_node_error(node_errors, node.node_id, "LeakyReLU negative_slope must be zero or greater.")
+    elif node.op == "GELU":
+        if params.get("approximate") not in {"none", "tanh"}:
+            _add_node_error(node_errors, node.node_id, "GELU approximate must be `none` or `tanh`.")
+    elif node.op == "Concat":
+        if not isinstance(params.get("dim"), int):
+            _add_node_error(node_errors, node.node_id, "Concat dim must be an integer.")
     elif node.op == "Flatten":
         for key in ("start_dim", "end_dim"):
             if not isinstance(params.get(key), int):
@@ -147,10 +322,10 @@ def _validate_common_graph(
     inputs = get_nodes_by_op(ir_graph, "Input")
     outputs = get_nodes_by_op(ir_graph, "Output")
 
-    if not inputs:
-        global_errors.append("Graph requires at least one Input node.")
-    if not outputs:
-        global_errors.append("Graph requires at least one Output node.")
+    if len(inputs) != 1:
+        global_errors.append("Graph requires exactly one Input node.")
+    if len(outputs) != 1:
+        global_errors.append("Graph requires exactly one Output node.")
 
     sorted_ids = topological_sort(ir_graph)
     if sorted_ids is None:
@@ -175,15 +350,63 @@ def _validate_common_graph(
         elif node.category == "model":
             upstream_model_refs = [ref for ref in node.input_refs if node_map.get(ref) and node_map[ref].category == "model"]
             downstream_model_refs = [ref for ref in node.output_refs if node_map.get(ref) and node_map[ref].category == "model"]
-            if len(upstream_model_refs) > 1:
-                _add_node_error(node_errors, node.node_id, "The current model graph supports only a single upstream model connection.")
-            if len(downstream_model_refs) > 1:
-                _add_node_error(node_errors, node.node_id, "The current model graph supports only a single downstream model connection.")
+            if node.op in {"Add", "Concat"}:
+                if len(upstream_model_refs) != 2:
+                    _add_node_error(node_errors, node.node_id, f"{node.op} requires exactly two model inputs.")
+                model_bindings = [
+                    binding
+                    for binding in node.input_bindings
+                    if binding.get("source") in node_map and node_map[str(binding["source"])].category == "model"
+                ]
+                target_handles = [binding.get("targetHandle") for binding in model_bindings]
+                if set(target_handles) != {"input-0", "input-1"} or len(target_handles) != len(set(target_handles)):
+                    _add_node_error(
+                        node_errors,
+                        node.node_id,
+                        f"{node.op} inputs must occupy target ports `input-0` and `input-1` exactly once.",
+                    )
+            elif node.op == "Input":
+                if upstream_model_refs:
+                    _add_node_error(node_errors, node.node_id, "Input must not receive another model tensor.")
+            elif len(upstream_model_refs) != 1:
+                _add_node_error(node_errors, node.node_id, f"{node.op} requires exactly one upstream model connection.")
+
+            if node.op == "Output" and downstream_model_refs:
+                _add_node_error(node_errors, node.node_id, "Output must not connect to another model node.")
 
         if node.category == "model":
             _validate_model_params(node, node_errors)
         else:
             _validate_training_params(node, node_errors, warnings)
+
+    if len(inputs) == 1 and len(outputs) == 1 and sorted_ids is not None:
+        model_nodes = {node.node_id for node in ir_graph.nodes if node.category == "model"}
+        model_forward = {node_id: [] for node_id in model_nodes}
+        model_reverse = {node_id: [] for node_id in model_nodes}
+        for edge in ir_graph.edges:
+            source = edge.get("source")
+            target = edge.get("target")
+            if source in model_nodes and target in model_nodes:
+                model_forward[str(source)].append(str(target))
+                model_reverse[str(target)].append(str(source))
+
+        def walk(start: str, adjacency: dict[str, list[str]]) -> set[str]:
+            seen: set[str] = set()
+            stack = [start]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                stack.extend(adjacency.get(current, []))
+            return seen
+
+        reachable_from_input = walk(inputs[0].node_id, model_forward)
+        reaches_output = walk(outputs[0].node_id, model_reverse)
+        for node_id in sorted(model_nodes - reachable_from_input):
+            _add_node_error(node_errors, node_id, "Model node is not reachable from Input.")
+        for node_id in sorted(model_nodes - reaches_output):
+            _add_node_error(node_errors, node_id, "Model node cannot reach Output.")
 
 
 def _validate_training_graph(
@@ -318,7 +541,15 @@ def validate_graph(
     node_errors: dict[str, list[str]] = {}
     warnings: list[str] = []
 
+    _validate_module_metadata(ir_graph, global_errors)
     _validate_common_graph(ir_graph, node_errors, global_errors, warnings)
+
+    if topological_sort(ir_graph) is not None:
+        from app.services.shape_infer import infer_graph_shapes
+
+        for node_id, result in infer_graph_shapes(ir_graph).items():
+            for message in result.errors:
+                _add_node_error(node_errors, node_id, message)
 
     if require_training:
         _validate_training_graph(ir_graph, node_errors, global_errors, warnings)

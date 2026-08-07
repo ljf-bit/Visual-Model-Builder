@@ -13,6 +13,8 @@ LOCAL_CORS_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
 ]
 
 
@@ -24,7 +26,7 @@ def _parse_cors_origins() -> list[str]:
 app = FastAPI(
     title="Visual Model Builder API",
     description="Backend API for the Visual Model Builder teaching tool",
-    version="1.0.0",
+    version="1.0.0-beta.1",
 )
 
 cors_origins = _parse_cors_origins()

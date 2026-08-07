@@ -9,6 +9,21 @@ from typing import Any
 from app.services.training import _get_training_runs_root
 
 
+def _resolve_summary_path(run_id: str) -> Path | None:
+    """Resolve a run summary without allowing traversal or symlink escapes."""
+
+    if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
+        return None
+
+    root = _get_training_runs_root()
+    summary_path = (root / run_id / "training_summary.json").resolve()
+    try:
+        summary_path.relative_to(root)
+    except ValueError:
+        return None
+    return summary_path
+
+
 def _read_summary(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -79,10 +94,9 @@ def list_training_run_records(limit: int = 50) -> list[dict[str, Any]]:
 def get_training_run_summary(run_id: str) -> dict[str, Any] | None:
     """Return the raw persisted summary for one run id."""
 
-    if not run_id or "/" in run_id or "\\" in run_id:
+    summary_path = _resolve_summary_path(run_id)
+    if summary_path is None:
         return None
-
-    summary_path = _get_training_runs_root() / run_id / "training_summary.json"
     if not summary_path.exists():
         return None
     return _read_summary(summary_path)

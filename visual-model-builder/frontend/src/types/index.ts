@@ -36,7 +36,7 @@ export interface ParamSpec {
 // ============================================================
 
 /** Category for grouping nodes in the palette */
-export type NodeCategory = 'io' | 'layer' | 'activation' | 'train';
+export type NodeCategory = 'io' | 'layer' | 'activation' | 'merge' | 'train';
 
 /** Static definition of a node type, used by registry */
 export interface NodeTemplate {
@@ -46,6 +46,8 @@ export interface NodeTemplate {
   description?: string;
   inputPorts: number;
   outputPorts: number;
+  inputPortIds?: string[];
+  outputPortIds?: string[];
   params: ParamSpec[];
 }
 
@@ -65,6 +67,7 @@ export interface GraphNodeData {
   label: string;
   params: Record<string, unknown>;
   inferredInputShape?: number[] | null;
+  inferredInputShapes?: Array<number[] | null>;
   inferredOutputShape?: number[] | null;
   errors?: string[];
 }
@@ -90,6 +93,83 @@ export interface GraphEdge {
 // Project Persistence
 // ============================================================
 
+export interface ModulePortBinding {
+  nodeId: string;
+  handle: string;
+}
+
+export interface ModuleDefinition {
+  id: string;
+  name: string;
+  version: string;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  inputBindings: ModulePortBinding[];
+  outputBinding: ModulePortBinding;
+}
+
+export interface ModuleInstanceLayout {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ModuleInstance {
+  id: string;
+  definitionId: string;
+  seriesId: string;
+  index: number;
+  nodeIdsByLocalId: Record<string, string>;
+  overrides: Record<string, Record<string, unknown>>;
+  layout: ModuleInstanceLayout;
+  groupId?: string;
+}
+
+export interface ModuleSeries {
+  id: string;
+  label: string;
+  definitionId: string;
+  instanceIds: string[];
+}
+
+export interface ModuleGroup {
+  id: string;
+  kind: 'visual' | 'resnet-stage';
+  label: string;
+  seriesIds: string[];
+  layout: ModuleInstanceLayout;
+  params?: Record<string, unknown>;
+}
+
+export type ModuleViewLevel = 'overview' | 'blocks' | 'instance' | 'full';
+
+export interface ModuleViewState {
+  version: '1.1.0';
+  level: ModuleViewLevel;
+  scopeId: string | null;
+  focusedInstanceId: string | null;
+  cursorByScope: Record<string, number>;
+  expandedStageStackId: string | null;
+  expandedBlockStackId: string | null;
+  compactPositions: Record<string, { x: number; y: number }>;
+}
+
+export interface ProjectModules {
+  version: '1.2.0';
+  definitions: ModuleDefinition[];
+  instances: ModuleInstance[];
+  series: ModuleSeries[];
+  groups: ModuleGroup[];
+  view: ModuleViewState;
+}
+
+export interface ModuleExportFile {
+  format: 'visual-model-builder-module';
+  version: '1.0.0';
+  definition: ModuleDefinition;
+}
+
 /** Project metadata */
 export interface ProjectMetadata {
   name: string;
@@ -103,6 +183,7 @@ export interface ProjectGraph {
   metadata: ProjectMetadata;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  modules?: ProjectModules;
 }
 
 // ============================================================
@@ -112,6 +193,7 @@ export interface ProjectGraph {
 /** Shape inference result for a single node */
 export interface NodeShapeResult {
   inputShape: number[] | null;
+  inputShapes: Array<number[] | null>;
   outputShape: number[] | null;
   errors: string[];
 }

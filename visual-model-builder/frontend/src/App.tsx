@@ -1,10 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 
 import { Canvas } from './features/canvas';
 import { CodePanel } from './features/codegen';
-import { DatasetWizard } from './features/datasetWizard';
 import { Inspector } from './features/inspector';
 import { Palette } from './features/palette';
 import { TrainingPanel } from './features/training';
@@ -16,6 +15,10 @@ import { inferShapes, validateGraph, validateTrainingGraph } from './services';
 import { useAppStore } from './store';
 
 import './App.css';
+
+const DatasetWizard = lazy(() =>
+  import('./features/datasetWizard/DatasetWizard').then((module) => ({ default: module.DatasetWizard })),
+);
 
 type SaveFilePickerOptions = {
   suggestedName?: string;
@@ -55,6 +58,19 @@ function hasTextSelection(): boolean {
   return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0);
 }
 
+function getValidationFingerprint(project: ReturnType<typeof useAppStore.getState>['project']): string {
+  return JSON.stringify({
+    version: project.version,
+    createdAt: project.metadata.createdAt,
+    nodes: project.nodes.map((node) => ({
+      id: node.id,
+      type: node.type,
+      params: node.data.params,
+    })),
+    edges: project.edges,
+  });
+}
+
 const AppShell: React.FC = () => {
   const project = useAppStore((state) => state.project);
   const isDirty = useAppStore((state) => state.isDirty);
@@ -63,17 +79,24 @@ const AppShell: React.FC = () => {
   const setRemoteFeedback = useAppStore((state) => state.setRemoteFeedback);
   const markSaved = useAppStore((state) => state.markSaved);
   const openDatasetWizard = useAppStore((state) => state.openDatasetWizard);
+  const isDatasetWizardOpen = useAppStore((state) => state.isDatasetWizardOpen);
   const { theme, toggleTheme } = useTheme();
   const { toggleLanguage, t } = useLanguage();
   const [paletteWidth, setPaletteWidth] = useState(240);
   const [inspectorWidth, setInspectorWidth] = useState(300);
   const [bottomPanelHeight, setBottomPanelHeight] = useState(280);
+  const latestProjectRef = useRef(project);
+  const validationFingerprint = useMemo(() => getValidationFingerprint(project), [project]);
   const [activeResizer, setActiveResizer] = useState<null | {
     type: 'palette' | 'inspector' | 'bottom';
     startX: number;
     startY: number;
     startSize: number;
   }>(null);
+
+  useEffect(() => {
+    latestProjectRef.current = project;
+  }, [project]);
 
   useEffect(() => {
     if (!activeResizer) {
@@ -125,23 +148,30 @@ const AppShell: React.FC = () => {
       return;
     }
 
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const validationRequest = hasTrainingNodes(project.nodes)
-          ? validateTrainingGraph(project)
-          : validateGraph(project);
+        const projectToValidate = latestProjectRef.current;
+        const validationRequest = hasTrainingNodes(projectToValidate.nodes)
+          ? validateTrainingGraph(projectToValidate, controller.signal)
+          : validateGraph(projectToValidate, controller.signal);
         const [validationResult, shapeResult] = await Promise.all([
           validationRequest,
-          inferShapes(project),
+          inferShapes(projectToValidate, controller.signal),
         ]);
         setRemoteFeedback(validationResult, shapeResult);
       } catch (error) {
-        console.error('Failed to sync with backend:', error);
+        if (!controller.signal.aborted) {
+          console.error('Failed to sync with backend:', error);
+        }
       }
     }, 500);
 
-    return () => window.clearTimeout(timer);
-  }, [isDirty, project, setRemoteFeedback]);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isDirty, setRemoteFeedback, validationFingerprint]);
 
   const handleSave = useCallback(async () => {
     try {
@@ -371,7 +401,11 @@ const AppShell: React.FC = () => {
           />
           <Inspector />
         </div>
-        <DatasetWizard />
+        {isDatasetWizardOpen ? (
+          <Suspense fallback={null}>
+            <DatasetWizard />
+          </Suspense>
+        ) : null}
       </div>
   );
 };
