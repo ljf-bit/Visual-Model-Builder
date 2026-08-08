@@ -111,9 +111,11 @@ const TrainingPanelV2: React.FC = () => {
     }
 
     let disposed = false;
+    let timer: number | undefined;
+    const controller = new AbortController();
     const poll = async () => {
       try {
-        const job = await getTrainingJob(activeJobId);
+        const job = await getTrainingJob(activeJobId, controller.signal);
         if (disposed) {
           return;
         }
@@ -128,31 +130,42 @@ const TrainingPanelV2: React.FC = () => {
         if (terminalJobStatuses.has(job.status)) {
           setIsRunning(false);
           setActiveView(job.ok && job.logs.length > 0 ? 'curves' : 'analysis');
+          return;
         }
       } catch (error) {
+        if (disposed || controller.signal.aborted) {
+          return;
+        }
         const message = error instanceof Error ? error.message : 'Unknown training job polling error';
         setTrainingResult({
           ok: false,
           status: 'request_failed',
           logs: [],
-        errors: [message],
-        diagnostics: currentDiagnostics ?? null,
-        insights: null,
-        evaluation: null,
-        trainingMetadata: null,
-      });
+          errors: [message],
+          diagnostics: useAppStore.getState().trainingDiagnostics,
+          insights: null,
+          evaluation: null,
+          trainingMetadata: null,
+        });
         setIsRunning(false);
         setActiveView('analysis');
+        return;
+      }
+
+      if (!disposed) {
+        timer = window.setTimeout(() => void poll(), 700);
       }
     };
 
     void poll();
-    const timer = window.setInterval(poll, 700);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      controller.abort();
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
     };
-  }, [activeJobId, currentDiagnostics, isRunning, persistTerminalJob, setTrainingDiagnostics, setTrainingResult]);
+  }, [activeJobId, isRunning, persistTerminalJob, setTrainingDiagnostics, setTrainingResult]);
 
   const handleRunTraining = async () => {
     try {
@@ -280,7 +293,11 @@ const TrainingPanelV2: React.FC = () => {
             {t('training.saveResults')}
           </button>
           {isRunning ? (
-            <button className="training-panel-save-btn danger" onClick={handleCancelTraining} disabled={cancelRequested}>
+            <button
+              className="training-panel-save-btn danger"
+              onClick={handleCancelTraining}
+              disabled={cancelRequested || !activeJobId}
+            >
               {cancelRequested ? t('training.cancelling') : t('training.cancel')}
             </button>
           ) : null}

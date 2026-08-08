@@ -8,9 +8,17 @@ MODEL_NODE_TYPES = {
     "Input",
     "Conv2d",
     "ReLU",
+    "LeakyReLU",
+    "GELU",
     "MaxPool2d",
+    "AvgPool2d",
+    "AdaptiveAvgPool2d",
+    "BatchNorm2d",
+    "Dropout",
     "Flatten",
     "Linear",
+    "Add",
+    "Concat",
     "Output",
 }
 DATA_NODE_TYPES = {"Dataset", "DataLoader"}
@@ -28,6 +36,7 @@ class IRNode(BaseModel):
     runtime_config: dict[str, Any] = Field(default_factory=dict)
     input_refs: list[str] = Field(default_factory=list)
     output_refs: list[str] = Field(default_factory=list)
+    input_bindings: list[dict[str, str | None]] = Field(default_factory=list)
     inferred_input_shape: list[int] | None = None
     inferred_output_shape: list[int] | None = None
     errors: list[str] = Field(default_factory=list)
@@ -46,7 +55,8 @@ class IRGraph(BaseModel):
 
     version: str
     nodes: list[IRNode]
-    edges: list[dict[str, str]]
+    edges: list[dict[str, str | None]]
+    modules: dict[str, Any] | None = None
 
 
 def get_node_category(op: str) -> str:
@@ -85,10 +95,18 @@ def project_to_ir(project) -> IRGraph:
 
     forward_adj: dict[str, list[str]] = {node.id: [] for node in project.nodes}
     reverse_adj: dict[str, list[str]] = {node.id: [] for node in project.nodes}
+    input_bindings: dict[str, list[dict[str, str | None]]] = {node.id: [] for node in project.nodes}
 
     for edge in project.edges:
         forward_adj[edge.source].append(edge.target)
         reverse_adj[edge.target].append(edge.source)
+        input_bindings[edge.target].append(
+            {
+                "source": edge.source,
+                "sourceHandle": edge.source_handle,
+                "targetHandle": edge.target_handle,
+            }
+        )
 
     ir_nodes = []
     for node in project.nodes:
@@ -103,12 +121,43 @@ def project_to_ir(project) -> IRGraph:
                 runtime_config=node.data.params if category != "model" else {},
                 input_refs=reverse_adj.get(node.id, []),
                 output_refs=forward_adj.get(node.id, []),
+                input_bindings=input_bindings.get(node.id, []),
             )
         )
 
-    ir_edges = [{"source": edge.source, "target": edge.target} for edge in project.edges]
+    ir_edges = [
+        {
+            "source": edge.source,
+            "target": edge.target,
+            "sourceHandle": edge.source_handle,
+            "targetHandle": edge.target_handle,
+        }
+        for edge in project.edges
+    ]
 
-    return IRGraph(version=project.version, nodes=ir_nodes, edges=ir_edges)
+    modules = project.modules.model_dump(by_alias=True) if project.modules is not None else None
+    return IRGraph(version=project.version, nodes=ir_nodes, edges=ir_edges, modules=modules)
+
+
+def ordered_input_refs(node: IRNode, node_map: dict[str, IRNode], model_only: bool = False) -> list[str]:
+    """Return input references in stable target-port order."""
+
+    bindings = list(enumerate(node.input_bindings))
+
+    def sort_key(item: tuple[int, dict[str, str | None]]) -> tuple[int, int]:
+        index, binding = item
+        handle = binding.get("targetHandle")
+        if isinstance(handle, str) and handle.startswith("input-"):
+            try:
+                return (0, int(handle.removeprefix("input-")))
+            except ValueError:
+                pass
+        return (1, index)
+
+    refs = [str(binding["source"]) for _, binding in sorted(bindings, key=sort_key)]
+    if model_only:
+        refs = [ref for ref in refs if ref in node_map and node_map[ref].category == "model"]
+    return refs
 
 
 def topological_sort(ir_graph: IRGraph) -> list[str] | None:

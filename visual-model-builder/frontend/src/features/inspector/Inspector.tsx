@@ -7,6 +7,7 @@ import { getNodeBehavior } from '../../registry';
 import { inspectDataset } from '../../services';
 import { useAppStore } from '../../store';
 import type { InspectDatasetResponse, ParamSpec } from '../../types';
+import ModuleInspector from './ModuleInspector';
 
 function formatListValue(value: unknown): string {
   if (Array.isArray(value)) {
@@ -177,6 +178,7 @@ function renderParamControl(
 
 const Inspector: React.FC = () => {
   const selectedNodeId = useAppStore((state) => state.selectedNodeId);
+  const selectedModuleSeriesId = useAppStore((state) => state.selectedModuleSeriesId);
   const project = useAppStore((state) => state.project);
   const nodes = useAppStore((state) => state.project.nodes);
   const trainingDiagnostics = useAppStore((state) => state.trainingDiagnostics);
@@ -245,6 +247,10 @@ const Inspector: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [datasetSignature, selectedNode, selectedParams]);
 
+  if (selectedModuleSeriesId) {
+    return <ModuleInspector seriesId={selectedModuleSeriesId} />;
+  }
+
   if (!selectedNode || !behavior) {
     return (
       <aside className="inspector">
@@ -269,7 +275,13 @@ const Inspector: React.FC = () => {
       <div className="inspector-shapes">
         <div className="inspector-shape">
           <span>{t('inspector.inputShape')}</span>
-          <code>{selectedNode.data.inferredInputShape ? JSON.stringify(selectedNode.data.inferredInputShape) : '--'}</code>
+          <code>
+            {selectedNode.data.inferredInputShapes && selectedNode.data.inferredInputShapes.length > 1
+              ? JSON.stringify(selectedNode.data.inferredInputShapes)
+              : selectedNode.data.inferredInputShape
+                ? JSON.stringify(selectedNode.data.inferredInputShape)
+                : '--'}
+          </code>
         </div>
         <div className="inspector-shape">
           <span>{t('inspector.outputShape')}</span>

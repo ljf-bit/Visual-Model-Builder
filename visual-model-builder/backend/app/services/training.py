@@ -14,7 +14,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Mapping
 
-from app.services.graph_ir import IRGraph, IRNode, topological_sort
+from app.services.graph_ir import IRGraph, IRNode, ordered_input_refs, topological_sort
 
 
 @dataclass(slots=True)
@@ -179,14 +179,46 @@ def _build_torch_layer(node: IRNode, nn: Any):
             kernel_size=int(params.get("kernel_size", 3)),
             stride=int(params.get("stride", 1)),
             padding=int(params.get("padding", 0)),
+            dilation=int(params.get("dilation", 1)),
+            groups=int(params.get("groups", 1)),
+            bias=bool(params.get("bias", True)),
         )
     if node.op == "ReLU":
         return nn.ReLU(inplace=bool(params.get("inplace", False)))
+    if node.op == "LeakyReLU":
+        return nn.LeakyReLU(
+            negative_slope=float(params.get("negative_slope", 0.01)),
+            inplace=bool(params.get("inplace", False)),
+        )
+    if node.op == "GELU":
+        return nn.GELU(approximate=str(params.get("approximate", "none")))
     if node.op == "MaxPool2d":
         return nn.MaxPool2d(
             kernel_size=int(params.get("kernel_size", 2)),
             stride=int(params.get("stride", 2)),
             padding=int(params.get("padding", 0)),
+        )
+    if node.op == "AvgPool2d":
+        return nn.AvgPool2d(
+            kernel_size=int(params.get("kernel_size", 2)),
+            stride=int(params.get("stride", 2)),
+            padding=int(params.get("padding", 0)),
+        )
+    if node.op == "AdaptiveAvgPool2d":
+        output_size = int(params.get("output_size", 1))
+        return nn.AdaptiveAvgPool2d((output_size, output_size))
+    if node.op == "BatchNorm2d":
+        return nn.BatchNorm2d(
+            int(params.get("num_features", 1)),
+            eps=float(params.get("eps", 1e-5)),
+            momentum=float(params.get("momentum", 0.1)),
+            affine=bool(params.get("affine", True)),
+            track_running_stats=bool(params.get("track_running_stats", True)),
+        )
+    if node.op == "Dropout":
+        return nn.Dropout(
+            p=float(params.get("p", 0.5)),
+            inplace=bool(params.get("inplace", False)),
         )
     if node.op == "Flatten":
         start_dim = int(params.get("start_dim", 0))
@@ -207,24 +239,47 @@ def _build_torch_layer(node: IRNode, nn: Any):
 
 
 def build_runtime_model(ir_graph: IRGraph):
-    """Instantiate a sequential runtime model from model nodes."""
+    """Instantiate a DAG runtime model that follows graph tensor edges."""
 
-    _, nn, _, _, _, _ = _load_torch_runtime()
-    modules = [
-        _build_torch_layer(node, nn)
-        for node in get_model_nodes_in_order(ir_graph)
-        if node.op not in {"Input", "Output"}
-    ]
+    torch, nn, _, _, _, _ = _load_torch_runtime()
+    model_nodes = get_model_nodes_in_order(ir_graph)
+    node_map = get_node_map(ir_graph)
+    module_keys: dict[str, str] = {}
+    modules: dict[str, Any] = {}
+    for index, node in enumerate(model_nodes):
+        if node.op in {"Input", "Output", "Add", "Concat"}:
+            continue
+        key = f"layer_{index}"
+        module_keys[node.node_id] = key
+        modules[key] = _build_torch_layer(node, nn)
 
     class GraphModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.layers = nn.ModuleList(modules)
+            self.layers = nn.ModuleDict(modules)
 
         def forward(self, x):
-            for layer in self.layers:
-                x = layer(x)
-            return x
+            values: dict[str, Any] = {}
+            output = x
+            for node in model_nodes:
+                if node.op == "Input":
+                    values[node.node_id] = x
+                    continue
+
+                refs = ordered_input_refs(node, node_map, model_only=True)
+                inputs = [values[ref] for ref in refs]
+                if node.op == "Output":
+                    output = inputs[0]
+                    values[node.node_id] = output
+                elif node.op == "Add":
+                    values[node.node_id] = inputs[0] + inputs[1]
+                elif node.op == "Concat":
+                    dim = int(node.params.get("dim", 0))
+                    runtime_dim = dim + 1 if dim >= 0 else dim
+                    values[node.node_id] = torch.cat(inputs, dim=runtime_dim)
+                else:
+                    values[node.node_id] = self.layers[module_keys[node.node_id]](inputs[0])
+            return output
 
     return GraphModel()
 

@@ -42,6 +42,9 @@ visual-model-builder/frontend/dist/
 visual-model-builder/frontend/dist-ssr/
 visual-model-builder/frontend/.vite/
 visual-model-builder/frontend/.vite-temp/
+visual-model-builder/frontend/playwright-report/
+visual-model-builder/frontend/test-results/
+visual-model-builder/frontend/blob-report/
 
 # Backend training artifacts
 visual-model-builder/backend/data/

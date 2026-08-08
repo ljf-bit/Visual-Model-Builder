@@ -31,11 +31,20 @@ router = APIRouter()
 
 
 def _collect_errors(global_errors, node_errors, node_results) -> list[str]:
-    errors = list(global_errors)
+    errors: list[str] = []
+
+    def append_unique(message: str) -> None:
+        if message and message not in errors:
+            errors.append(message)
+
+    for message in global_errors:
+        append_unique(message)
     for errs in node_errors.values():
-        errors.extend(errs)
+        for message in errs:
+            append_unique(message)
     for result in node_results.values():
-        errors.extend(result.errors)
+        for message in result.errors:
+            append_unique(message)
     return errors
 
 
@@ -124,7 +133,7 @@ async def inspect_dataset(request: InspectDatasetRequest):
 
 
 @router.post("/run-training", response_model=RunTrainingResponse)
-async def run_training(request: ProjectRequest):
+def run_training(request: ProjectRequest):
     """Execute the synchronous training loop for compatibility."""
 
     ir_graph = project_to_ir(request.project)

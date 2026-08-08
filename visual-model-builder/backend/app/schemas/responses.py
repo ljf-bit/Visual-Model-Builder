@@ -9,6 +9,7 @@ class NodeShapeResult(BaseModel):
     """Shape inference result for a single node."""
 
     input_shape: list[int] | None = Field(None, alias="inputShape")
+    input_shapes: list[list[int] | None] = Field(default_factory=list, alias="inputShapes")
     output_shape: list[int] | None = Field(None, alias="outputShape")
     errors: list[str] = Field(default_factory=list)
 

@@ -11,12 +11,22 @@
 
 import { create } from 'zustand';
 import { applyAutoFixActionsToProject } from '../graph/autoFixActions';
+import {
+  initializeProjectCompactView,
+  prepareModuleViewTransition,
+} from '../graph/canvasProjection';
 import { getNextNodeId, normalizeProjectGraph } from '../graph/graphUtils';
+import {
+  createEmptyProjectModules,
+  findModuleInstanceForNode,
+  refreshModuleLayouts,
+} from '../graph/moduleOperations';
 import type {
   AutoFixAction,
   GeneratedCodeMode,
   GraphEdge,
   GraphNode,
+  ModuleViewState,
   ProjectGraph,
   RunTrainingResponse,
   TrainingDiagnosticsResponse,
@@ -32,6 +42,8 @@ export interface AppState {
 
   /** Currently selected node ID */
   selectedNodeId: string | null;
+  selectedNodeIds: string[];
+  selectedModuleSeriesId: string | null;
 
   /** Internal clipboard for node copy/paste */
   copiedNode: GraphNode | null;
@@ -84,7 +96,7 @@ export interface AppState {
   removeEdge: (edgeId: string) => void;
 
   /** Set nodes (bulk replacement, for React Flow sync) */
-  setNodes: (nodes: GraphNode[]) => void;
+  setNodes: (nodes: GraphNode[], historyBase?: ProjectGraph) => void;
 
   /** Set edges (bulk replacement, for React Flow sync) */
   setEdges: (edges: GraphEdge[]) => void;
@@ -92,11 +104,22 @@ export interface AppState {
   /** Sync React Flow internal node state without creating an undo step */
   syncNodesFromCanvas: (nodes: GraphNode[]) => void;
 
+  /** Sync a module proxy drag and its compact positions without creating undo history */
+  syncModuleDragFromCanvas: (nodes: GraphNode[], view: ModuleViewState) => void;
+
+  /** Commit a module proxy drag as one undoable transaction */
+  commitModuleDragFromCanvas: (nodes: GraphNode[], view: ModuleViewState, historyBase: ProjectGraph) => void;
+
   /** Sync React Flow internal edge state without creating an undo step */
   syncEdgesFromCanvas: (edges: GraphEdge[]) => void;
 
   /** Select a node */
   setSelectedNodeId: (nodeId: string | null) => void;
+  setSelectedNodeIds: (nodeIds: string[]) => void;
+  setSelectedModuleSeriesId: (seriesId: string | null) => void;
+
+  /** Update canvas-only module presentation without adding graph undo history */
+  setModuleViewState: (view: ModuleViewState) => void;
 
   /** Open the dataset wizard */
   openDatasetWizard: () => void;
@@ -128,7 +151,10 @@ export interface AppState {
   /** Apply one or more deterministic graph repair actions */
   applyAutoFixActions: (actions: AutoFixAction[]) => void;
 
-  /** Sync backend feedback into nodes and reset dirty flag */
+  /** Apply a complete graph replacement as one undoable transaction */
+  applyGraphTransaction: (project: ProjectGraph, selectedNodeId?: string | null) => void;
+
+  /** Sync backend feedback into nodes without changing save state */
   setRemoteFeedback: (valRes: import('../types').ValidateGraphResponse, shapeRes: import('../types').InferShapesResponse) => void;
 
   /** Mark project as saved */
@@ -145,7 +171,7 @@ export interface AppState {
 function createEmptyProject(name = 'Untitled Project'): ProjectGraph {
   const now = new Date().toISOString();
   return {
-    version: '2.0.0',
+    version: '3.3.0',
     metadata: {
       name,
       createdAt: now,
@@ -153,6 +179,7 @@ function createEmptyProject(name = 'Untitled Project'): ProjectGraph {
     },
     nodes: [],
     edges: [],
+    modules: createEmptyProjectModules(),
   };
 }
 
@@ -280,14 +307,14 @@ function createStarterProject(): ProjectGraph {
   ];
 
   return {
-    version: '2.0.0',
+    version: '3.3.0',
     metadata: {
       name: 'Portfolio CNN Training Demo',
       createdAt: now,
       updatedAt: now,
     },
     nodes,
-    edges: [
+    edges: sanitizeEdges([
       { id: 'e1', source: 'Dataset_1', target: 'DataLoader_1' },
       { id: 'e2', source: 'DataLoader_1', target: 'Input_1' },
       { id: 'e3', source: 'Input_1', target: 'Conv2d_1' },
@@ -300,7 +327,8 @@ function createStarterProject(): ProjectGraph {
       { id: 'e10', source: 'Loss_1', target: 'Trainer_1' },
       { id: 'e11', source: 'Optimizer_1', target: 'Trainer_1' },
       { id: 'e12', source: 'Metric_1', target: 'Trainer_1' },
-    ],
+    ]),
+    modules: createEmptyProjectModules(),
   };
 }
 
@@ -344,8 +372,8 @@ function sanitizeEdge(edge: GraphEdge): GraphEdge {
     id: edge.id,
     source: edge.source,
     target: edge.target,
-    sourceHandle: edge.sourceHandle,
-    targetHandle: edge.targetHandle,
+    sourceHandle: edge.sourceHandle ?? 'output',
+    targetHandle: edge.targetHandle ?? 'input',
   };
 }
 
@@ -366,10 +394,12 @@ function createProjectChangeState(
   state: AppState,
   nextProject: ProjectGraph,
   overrides: Partial<AppState> = {},
+  historyBase: ProjectGraph = state.project,
 ): Partial<AppState> {
+  const preparedProject = initializeProjectCompactView(nextProject);
   return {
-    project: nextProject,
-    historyPast: pushHistory(state.historyPast, state.project),
+    project: preparedProject,
+    historyPast: pushHistory(state.historyPast, historyBase),
     historyFuture: [],
     generatedCodeByMode: createEmptyGeneratedCode(),
     trainingResult: null,
@@ -416,6 +446,8 @@ function findNonOverlappingPosition(basePosition: GraphNode['position'], nodes: 
 export const useAppStore = create<AppState>((set, get) => ({
   project: createStarterProject(),
   selectedNodeId: null,
+  selectedNodeIds: [],
+  selectedModuleSeriesId: null,
   copiedNode: null,
   clipboardPasteCount: 0,
   generatedCodeByMode: createEmptyGeneratedCode(),
@@ -430,15 +462,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProject: (project) =>
     set(() => {
       const normalizedProject = normalizeProjectGraph(project) ?? createEmptyProject(project.metadata.name);
+      const preparedProject = initializeProjectCompactView({
+        ...normalizedProject,
+        nodes: sanitizeNodes(normalizedProject.nodes),
+        edges: sanitizeEdges(normalizedProject.edges),
+      });
 
       return {
-        project: {
-          ...normalizedProject,
-          nodes: sanitizeNodes(normalizedProject.nodes),
-          edges: sanitizeEdges(normalizedProject.edges),
-        },
+        project: preparedProject,
         isDirty: false,
         selectedNodeId: null,
+        selectedNodeIds: [],
+        selectedModuleSeriesId: null,
         copiedNode: null,
         clipboardPasteCount: 0,
         generatedCodeByMode: createEmptyGeneratedCode(),
@@ -480,20 +515,43 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
         {
           selectedNodeId: s.selectedNodeId === nodeId ? null : s.selectedNodeId,
+          selectedNodeIds: s.selectedNodeIds.filter((id) => id !== nodeId),
         },
       ),
     ),
 
   updateNodeParams: (nodeId, params) =>
-    set((s) =>
-      createProjectChangeState(s, {
+    set((s) => {
+      const instance = findModuleInstanceForNode(s.project, nodeId);
+      let modules = s.project.modules;
+      if (instance && modules) {
+        const localId = Object.entries(instance.nodeIdsByLocalId).find(([, concreteId]) => concreteId === nodeId)?.[0];
+        if (localId) {
+          modules = {
+            ...modules,
+            instances: modules.instances.map((item) =>
+              item.id === instance.id
+                ? {
+                    ...item,
+                    overrides: {
+                      ...item.overrides,
+                      [localId]: { ...(item.overrides[localId] ?? {}), ...params },
+                    },
+                  }
+                : item,
+            ),
+          };
+        }
+      }
+      return createProjectChangeState(s, {
         ...s.project,
         nodes: s.project.nodes.map((n) =>
           n.id === nodeId ? { ...n, data: { ...n.data, params: { ...n.data.params, ...params } } } : n,
         ),
+        modules,
         metadata: { ...s.project.metadata, updatedAt: new Date().toISOString() },
-      }),
-    ),
+      });
+    }),
 
   addEdge: (edge) =>
     set((s) =>
@@ -513,13 +571,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       }),
     ),
 
-  setNodes: (nodes) =>
+  setNodes: (nodes, historyBase) =>
     set((s) =>
-      createProjectChangeState(s, {
-        ...s.project,
-        nodes: sanitizeNodes(nodes),
-        metadata: { ...s.project.metadata, updatedAt: new Date().toISOString() },
-      }),
+      createProjectChangeState(
+        s,
+        {
+          ...s.project,
+          nodes: sanitizeNodes(nodes),
+          modules: refreshModuleLayouts(s.project.modules, nodes),
+          metadata: { ...s.project.metadata, updatedAt: new Date().toISOString() },
+        },
+        {},
+        historyBase,
+      ),
     ),
 
   setEdges: (edges) =>
@@ -536,8 +600,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       project: {
         ...s.project,
         nodes: sanitizeNodes(nodes),
+        modules: refreshModuleLayouts(s.project.modules, nodes),
       },
     })),
+
+  syncModuleDragFromCanvas: (nodes, view) =>
+    set((s) => {
+      const refreshedModules = refreshModuleLayouts(s.project.modules, nodes);
+      return {
+        project: {
+          ...s.project,
+          nodes: sanitizeNodes(nodes),
+          modules: refreshedModules ? { ...refreshedModules, view } : refreshedModules,
+        },
+      };
+    }),
+
+  commitModuleDragFromCanvas: (nodes, view, historyBase) =>
+    set((s) => {
+      const refreshedModules = refreshModuleLayouts(s.project.modules, nodes);
+      return createProjectChangeState(
+        s,
+        {
+          ...s.project,
+          nodes: sanitizeNodes(nodes),
+          modules: refreshedModules ? { ...refreshedModules, view } : refreshedModules,
+          metadata: { ...s.project.metadata, updatedAt: new Date().toISOString() },
+        },
+        {},
+        historyBase,
+      );
+    }),
 
   syncEdgesFromCanvas: (edges) =>
     set((s) => ({
@@ -547,7 +640,39 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     })),
 
-  setSelectedNodeId: (nodeId) => set({ selectedNodeId: nodeId }),
+  setSelectedNodeId: (nodeId) => set({
+    selectedNodeId: nodeId,
+    selectedNodeIds: nodeId ? [nodeId] : [],
+    selectedModuleSeriesId: null,
+  }),
+
+  setSelectedNodeIds: (nodeIds) => set({
+    selectedNodeIds: [...new Set(nodeIds)],
+    selectedNodeId: nodeIds.length === 1 ? nodeIds[0] : null,
+    selectedModuleSeriesId: null,
+  }),
+
+  setSelectedModuleSeriesId: (seriesId) => set({
+    selectedModuleSeriesId: seriesId,
+    selectedNodeId: null,
+    selectedNodeIds: [],
+  }),
+
+  setModuleViewState: (view) => set((state) => {
+    if (!state.project.modules) return { project: state.project };
+    const preparedView = prepareModuleViewTransition(state.project, view);
+    return {
+      project: {
+        ...state.project,
+        version: '3.3.0',
+        modules: {
+          ...state.project.modules,
+          version: '1.2.0',
+          view: preparedView,
+        },
+      },
+    };
+  }),
 
   openDatasetWizard: () => set({ isDatasetWizardOpen: true }),
 
@@ -603,6 +728,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         {
           clipboardPasteCount: pasteIndex,
           selectedNodeId: newNode.id,
+          selectedNodeIds: [newNode.id],
+          selectedModuleSeriesId: null,
         },
       ),
     );
@@ -622,6 +749,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       project: previousProject,
       selectedNodeId: null,
+      selectedNodeIds: [],
+      selectedModuleSeriesId: null,
       generatedCodeByMode: createEmptyGeneratedCode(),
       trainingResult: null,
       globalErrors: [],
@@ -658,10 +787,26 @@ export const useAppStore = create<AppState>((set, get) => ({
         applyAutoFixActionsToProject(s.project, actions),
         {
           selectedNodeId: s.selectedNodeId,
+          selectedNodeIds: s.selectedNodeIds,
+          selectedModuleSeriesId: s.selectedModuleSeriesId,
           globalErrors: [],
         },
       );
     }),
+
+  applyGraphTransaction: (project, selectedNodeId = null) =>
+    set((s) =>
+      createProjectChangeState(
+        s,
+        project,
+        {
+          selectedNodeId,
+          selectedNodeIds: selectedNodeId ? [selectedNodeId] : [],
+          selectedModuleSeriesId: null,
+          globalErrors: [],
+        },
+      ),
+    ),
 
   setRemoteFeedback: (valRes, shapeRes) => set((s) => {
     const updatedNodes = s.project.nodes.map(node => {
@@ -675,6 +820,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             data: {
                 ...node.data,
                 inferredInputShape: shapeData?.inputShape ?? null,
+                inferredInputShapes: shapeData?.inputShapes ?? [],
                 inferredOutputShape: shapeData?.outputShape ?? null,
                 errors: allErrors
             }
@@ -689,7 +835,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         globalErrors: valRes.globalErrors,
         trainingResult: s.trainingResult,
         trainingDiagnostics: s.trainingDiagnostics,
-        isDirty: false
     };
   }),
 
@@ -698,6 +843,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   resetProject: (name) => set({
     project: createEmptyProject(name),
     selectedNodeId: null,
+    selectedNodeIds: [],
+    selectedModuleSeriesId: null,
     copiedNode: null,
     clipboardPasteCount: 0,
     generatedCodeByMode: createEmptyGeneratedCode(),

@@ -20,22 +20,38 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000';
 
-async function post<T>(path: string, body: unknown): Promise<T> {
+async function getApiError(res: Response): Promise<Error> {
+  let detail = '';
+
+  try {
+    const payload = await res.json() as { detail?: unknown };
+    if (typeof payload.detail === 'string') {
+      detail = payload.detail;
+    }
+  } catch {
+    // The backend may return an empty or non-JSON error response.
+  }
+
+  return new Error(`API error ${res.status}: ${detail || res.statusText || 'Request failed'}`);
+}
+
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
-    throw new Error(`API error ${res.status}: ${res.statusText}`);
+    throw await getApiError(res);
   }
   return res.json() as Promise<T>;
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`);
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { signal });
   if (!res.ok) {
-    throw new Error(`API error ${res.status}: ${res.statusText}`);
+    throw await getApiError(res);
   }
   return res.json() as Promise<T>;
 }
@@ -50,13 +66,13 @@ export async function healthCheck(): Promise<{ status: string }> {
 }
 
 /** Validate the project graph */
-export async function validateGraph(project: ProjectGraph): Promise<ValidateGraphResponse> {
-  return post('/validate-graph', { project });
+export async function validateGraph(project: ProjectGraph, signal?: AbortSignal): Promise<ValidateGraphResponse> {
+  return post('/validate-graph', { project }, signal);
 }
 
 /** Infer shapes for all nodes */
-export async function inferShapes(project: ProjectGraph): Promise<InferShapesResponse> {
-  return post('/infer-shapes', { project });
+export async function inferShapes(project: ProjectGraph, signal?: AbortSignal): Promise<InferShapesResponse> {
+  return post('/infer-shapes', { project }, signal);
 }
 
 /** Generate PyTorch code from the graph */
@@ -65,8 +81,8 @@ export async function generateCode(project: ProjectGraph): Promise<GenerateCodeR
 }
 
 /** Validate a training graph */
-export async function validateTrainingGraph(project: ProjectGraph): Promise<ValidateGraphResponse> {
-  return post('/validate-training-graph', { project });
+export async function validateTrainingGraph(project: ProjectGraph, signal?: AbortSignal): Promise<ValidateGraphResponse> {
+  return post('/validate-training-graph', { project }, signal);
 }
 
 /** Generate a training script from the graph */
@@ -85,8 +101,8 @@ export async function createTrainingJob(project: ProjectGraph): Promise<Training
 }
 
 /** Poll an asynchronous training job */
-export async function getTrainingJob(jobId: string): Promise<TrainingJobResponse> {
-  return get(`/training-jobs/${jobId}`);
+export async function getTrainingJob(jobId: string, signal?: AbortSignal): Promise<TrainingJobResponse> {
+  return get(`/training-jobs/${jobId}`, signal);
 }
 
 /** Request best-effort cancellation for an asynchronous training job */

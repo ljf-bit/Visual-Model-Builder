@@ -38,6 +38,9 @@ const Conv2dNode: NodeBehavior = {
       { key: 'kernel_size', label: 'Kernel Size', type: 'int', required: true, defaultValue: 3, helpText: 'Convolution kernel size.' },
       { key: 'stride', label: 'Stride', type: 'int', required: true, defaultValue: 1, helpText: 'Step size of the kernel.' },
       { key: 'padding', label: 'Padding', type: 'int', required: true, defaultValue: 0, helpText: 'Zero padding size.' },
+      { key: 'dilation', label: 'Dilation', type: 'int', required: true, defaultValue: 1, helpText: 'Spacing between kernel elements.' },
+      { key: 'groups', label: 'Groups', type: 'int', required: true, defaultValue: 1, helpText: 'Number of blocked input/output channel groups.' },
+      { key: 'bias', label: 'Bias', type: 'bool', required: false, defaultValue: true, helpText: 'Whether to learn an additive bias.' },
     ],
   },
   defaultData: () => ({
@@ -46,6 +49,9 @@ const Conv2dNode: NodeBehavior = {
     kernel_size: 3,
     stride: 1,
     padding: 0,
+    dilation: 1,
+    groups: 1,
+    bias: true,
   }),
 };
 
@@ -85,6 +91,136 @@ const MaxPool2dNode: NodeBehavior = {
     stride: 2,
     padding: 0,
   }),
+};
+
+const AvgPool2dNode: NodeBehavior = {
+  template: {
+    type: 'AvgPool2d',
+    displayName: 'AvgPool2d',
+    category: 'layer',
+    description: 'Average pooling over spatial dimensions.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'kernel_size', label: 'Kernel Size', type: 'int', required: true, defaultValue: 2 },
+      { key: 'stride', label: 'Stride', type: 'int', required: true, defaultValue: 2 },
+      { key: 'padding', label: 'Padding', type: 'int', required: true, defaultValue: 0 },
+    ],
+  },
+  defaultData: () => ({ kernel_size: 2, stride: 2, padding: 0 }),
+};
+
+const AdaptiveAvgPool2dNode: NodeBehavior = {
+  template: {
+    type: 'AdaptiveAvgPool2d',
+    displayName: 'AdaptiveAvgPool2d',
+    category: 'layer',
+    description: 'Pool to a fixed square spatial output size.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'output_size', label: 'Output Size', type: 'int', required: true, defaultValue: 1 },
+    ],
+  },
+  defaultData: () => ({ output_size: 1 }),
+};
+
+const BatchNorm2dNode: NodeBehavior = {
+  template: {
+    type: 'BatchNorm2d',
+    displayName: 'BatchNorm2d',
+    category: 'layer',
+    description: 'Normalize each channel across a mini-batch.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'num_features', label: 'Features', type: 'int', required: true, defaultValue: 16 },
+      { key: 'eps', label: 'Epsilon', type: 'float', required: true, defaultValue: 0.00001 },
+      { key: 'momentum', label: 'Momentum', type: 'float', required: true, defaultValue: 0.1 },
+      { key: 'affine', label: 'Affine', type: 'bool', required: false, defaultValue: true },
+      { key: 'track_running_stats', label: 'Track Stats', type: 'bool', required: false, defaultValue: true },
+    ],
+  },
+  defaultData: () => ({ num_features: 16, eps: 0.00001, momentum: 0.1, affine: true, track_running_stats: true }),
+};
+
+const DropoutNode: NodeBehavior = {
+  template: {
+    type: 'Dropout',
+    displayName: 'Dropout',
+    category: 'layer',
+    description: 'Randomly zero activations during training.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'p', label: 'Probability', type: 'float', required: true, defaultValue: 0.5 },
+      { key: 'inplace', label: 'Inplace', type: 'bool', required: false, defaultValue: false },
+    ],
+  },
+  defaultData: () => ({ p: 0.5, inplace: false }),
+};
+
+const LeakyReLUNode: NodeBehavior = {
+  template: {
+    type: 'LeakyReLU',
+    displayName: 'LeakyReLU',
+    category: 'activation',
+    description: 'ReLU with a configurable negative slope.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'negative_slope', label: 'Negative Slope', type: 'float', required: true, defaultValue: 0.01 },
+      { key: 'inplace', label: 'Inplace', type: 'bool', required: false, defaultValue: false },
+    ],
+  },
+  defaultData: () => ({ negative_slope: 0.01, inplace: false }),
+};
+
+const GELUNode: NodeBehavior = {
+  template: {
+    type: 'GELU',
+    displayName: 'GELU',
+    category: 'activation',
+    description: 'Gaussian Error Linear Unit activation.',
+    inputPorts: 1,
+    outputPorts: 1,
+    params: [
+      { key: 'approximate', label: 'Approximation', type: 'select', required: true, defaultValue: 'none', options: ['none', 'tanh'] },
+    ],
+  },
+  defaultData: () => ({ approximate: 'none' }),
+};
+
+const AddNode: NodeBehavior = {
+  template: {
+    type: 'Add',
+    displayName: 'Add',
+    category: 'merge',
+    description: 'Element-wise addition for residual connections.',
+    inputPorts: 2,
+    outputPorts: 1,
+    inputPortIds: ['input-0', 'input-1'],
+    outputPortIds: ['output'],
+    params: [],
+  },
+  defaultData: () => ({}),
+};
+
+const ConcatNode: NodeBehavior = {
+  template: {
+    type: 'Concat',
+    displayName: 'Concat',
+    category: 'merge',
+    description: 'Concatenate two tensors along a sample-relative dimension.',
+    inputPorts: 2,
+    outputPorts: 1,
+    inputPortIds: ['input-0', 'input-1'],
+    outputPortIds: ['output'],
+    params: [
+      { key: 'dim', label: 'Dimension', type: 'int', required: true, defaultValue: 0, helpText: '0 concatenates CNN channel dimensions.' },
+    ],
+  },
+  defaultData: () => ({ dim: 0 }),
 };
 
 const FlattenNode: NodeBehavior = {
@@ -518,9 +654,17 @@ export const nodeRegistry: Record<string, NodeBehavior> = {
   Input: InputNode,
   Conv2d: Conv2dNode,
   ReLU: ReLUNode,
+  LeakyReLU: LeakyReLUNode,
+  GELU: GELUNode,
   MaxPool2d: MaxPool2dNode,
+  AvgPool2d: AvgPool2dNode,
+  AdaptiveAvgPool2d: AdaptiveAvgPool2dNode,
+  BatchNorm2d: BatchNorm2dNode,
+  Dropout: DropoutNode,
   Flatten: FlattenNode,
   Linear: LinearNode,
+  Add: AddNode,
+  Concat: ConcatNode,
   Output: OutputNode,
   Dataset: DatasetNode,
   DataLoader: DataLoaderNode,

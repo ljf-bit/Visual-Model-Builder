@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services import training as training_service
 from app.services.training import compute_classification_metrics
+from app.services.training_runs import get_training_run_summary
 
 client = TestClient(app)
 
@@ -525,6 +526,15 @@ def test_training_runs_api_lists_and_loads_persisted_runs(monkeypatch):
     detail_data = detail_response.json()
     assert detail_data["runId"] == run_id
     assert detail_data["summary"]["evaluation"]["configHash"]
+
+
+def test_training_run_detail_rejects_parent_directory_traversal(tmp_path, monkeypatch):
+    runs_dir = tmp_path / "training_runs"
+    runs_dir.mkdir()
+    (tmp_path / "training_summary.json").write_text('{"secret": true}', encoding="utf-8")
+    monkeypatch.setenv("VMB_TRAINING_RUNS_DIR", str(runs_dir))
+
+    assert get_training_run_summary("..") is None
 
 
 def test_training_job_fails_when_diagnostics_fail():
